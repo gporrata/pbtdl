@@ -172,26 +172,37 @@ impl SearchEngine {
         let mut failures = Vec::new();
         for validated in candidates {
             let candidate_url = validated.candidate.as_url();
-            let opened = match renderer.open(candidate_url).await {
-                Ok(document) => document,
-                Err(error) => {
-                    failures.push(search_failure(
-                        SearchFailureStage::CandidateOpen,
-                        candidate_url,
-                        browser_reason(&error),
-                    ));
-                    continue;
-                }
-            };
-            let search_form = match validate_candidate_page(&opened) {
-                Ok(form) => form,
-                Err(_) => {
-                    failures.push(search_failure(
-                        SearchFailureStage::FormValidation,
-                        candidate_url,
-                        SearchFailureReason::UnsupportedPage,
-                    ));
-                    continue;
+            let search_form = if validated.search_form.method == FormMethod::Get
+                && build_get_search_url(
+                    &validated.search_form.action,
+                    &validated.search_form.controls,
+                    query,
+                )
+                .is_some()
+            {
+                validated.search_form.clone()
+            } else {
+                let opened = match renderer.open(candidate_url).await {
+                    Ok(document) => document,
+                    Err(error) => {
+                        failures.push(search_failure(
+                            SearchFailureStage::CandidateOpen,
+                            candidate_url,
+                            browser_reason(&error),
+                        ));
+                        continue;
+                    }
+                };
+                match validate_candidate_page(&opened) {
+                    Ok(form) => form,
+                    Err(_) => {
+                        failures.push(search_failure(
+                            SearchFailureStage::FormValidation,
+                            candidate_url,
+                            SearchFailureReason::UnsupportedPage,
+                        ));
+                        continue;
+                    }
                 }
             };
             let submitted = match renderer.submit(&search_form, query).await {

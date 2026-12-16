@@ -7,7 +7,7 @@ use crate::config::DiscoveryConfig;
 use async_trait::async_trait;
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -207,23 +207,42 @@ impl DiscoveryEngine {
         renderer: &mut dyn PageRenderer,
         settings: &DiscoveryConfig,
     ) -> Result<DiscoveryOutcome, DiscoveryError> {
+        let mut run = self.start_discovery_run(settings);
+        let mut candidates = Vec::new();
+        while let Some(candidate) = self.validate_next_candidate(renderer, &mut run).await {
+            candidates.push(candidate);
+        }
+        let report = self.finish_discovery_run(run);
+        if candidates.is_empty() {
+            return Err(DiscoveryError::NoUsableCandidates {
+                failures: report.failures,
+                cache_warning: report.cache_warning,
+            });
+        }
+        Ok(DiscoveryOutcome {
+            candidates,
+            failures: report.failures,
+            cache_warning: report.cache_warning,
+        })
+    }
+
+    pub fn start_discovery_run(&self, settings: &DiscoveryConfig) -> DiscoveryRun {
         let source_limit = settings.max_source_pages.get().min(HARD_MAX_SOURCE_PAGES);
         let candidate_limit = settings.max_candidates.get().min(HARD_MAX_CANDIDATES);
-        let mut failures = Vec::new();
-        let mut cache = HealthCache::load(&self.cache_file);
-        let mut candidates = Vec::new();
+        let cache = HealthCache::load(&self.cache_file);
+        let mut pending = VecDeque::new();
         let mut seen_hosts = HashSet::new();
-
+        let mut failures = Vec::new();
         for cached in cache.fresh_successes(
             self.now_seconds,
             settings.cache_ttl_seconds,
             candidate_limit,
         ) {
-            push_candidate(&mut candidates, &mut seen_hosts, cached, candidate_limit);
+            push_candidate(&mut pending, &mut seen_hosts, cached, candidate_limit);
         }
         for seed in &settings.seed_candidates {
             if let Ok(candidate) = normalize_candidate(seed.clone()) {
-                push_candidate(&mut candidates, &mut seen_hosts, candidate, candidate_limit);
+                push_candidate(&mut pending, &mut seen_hosts, candidate, candidate_limit);
             } else {
                 failures.push(failure(
                     FailureStage::CandidatePreflight,
@@ -232,129 +251,199 @@ impl DiscoveryEngine {
                 ));
             }
         }
+        DiscoveryRun {
+            cache,
+            pending,
+            seen_hosts,
+            failures,
+            sources: settings
+                .source_pages
+                .iter()
+                .take(source_limit)
+                .cloned()
+                .collect(),
+            source_index: 0,
+            attempted: 0,
+            candidate_limit,
+        }
+    }
 
-        for source in settings.source_pages.iter().take(source_limit) {
-            if candidates.len() >= candidate_limit {
-                break;
+    pub async fn validate_next_candidate(
+        &self,
+        renderer: &mut dyn PageRenderer,
+        run: &mut DiscoveryRun,
+    ) -> Option<ValidatedCandidate> {
+        loop {
+            if run.attempted >= run.candidate_limit {
+                return None;
             }
-            if self
-                .policy
-                .validate(source, Duration::from_secs(5))
-                .await
-                .is_err()
-            {
-                failures.push(failure(
-                    FailureStage::DiscoverySource,
-                    source,
-                    FailureReason::RejectedNavigation,
-                ));
-                continue;
-            }
-            let rendered = match renderer.render(source).await {
-                Ok(rendered) => rendered,
-                Err(error) => {
-                    failures.push(failure(
-                        FailureStage::DiscoverySource,
-                        source,
-                        reason_from_browser_error(&error),
-                    ));
-                    continue;
+            if run.pending.is_empty() {
+                if !self.load_next_source(renderer, run).await {
+                    return None;
                 }
-            };
-            if self
-                .policy
-                .validate(&rendered.url, Duration::from_secs(5))
-                .await
-                .is_err()
-            {
-                failures.push(failure(
-                    FailureStage::DiscoverySource,
-                    &rendered.url,
-                    FailureReason::RejectedNavigation,
-                ));
                 continue;
             }
-            let remaining = candidate_limit.saturating_sub(candidates.len());
-            for candidate in extract_candidates(&rendered, remaining) {
-                push_candidate(&mut candidates, &mut seen_hosts, candidate, candidate_limit);
+            let Some(candidate) = run.pending.pop_front() else {
+                continue;
+            };
+            run.attempted += 1;
+            match self
+                .accept_candidate(renderer, &mut run.cache, &candidate)
+                .await
+            {
+                Ok(validated) => return Some(validated),
+                Err(candidate_failure) => run.failures.push(candidate_failure),
             }
         }
+    }
 
-        let mut validated = Vec::new();
-        for candidate in candidates {
-            let url = candidate.as_url();
-            if self
-                .policy
-                .validate(url, Duration::from_secs(5))
-                .await
-                .is_err()
-            {
-                failures.push(failure(
-                    FailureStage::CandidatePreflight,
-                    url,
-                    FailureReason::RejectedNavigation,
-                ));
-                cache.record_failure(url, self.now_seconds);
-                continue;
-            }
-            let rendered = match renderer.render(url).await {
-                Ok(rendered) => rendered,
-                Err(error) => {
-                    failures.push(failure(
-                        FailureStage::CandidateRender,
-                        url,
-                        reason_from_browser_error(&error),
-                    ));
-                    cache.record_failure(url, self.now_seconds);
-                    continue;
-                }
-            };
-            if self
-                .policy
-                .validate(&rendered.url, Duration::from_secs(5))
-                .await
-                .is_err()
-            {
-                failures.push(failure(
-                    FailureStage::CandidateValidation,
-                    &rendered.url,
-                    FailureReason::RejectedNavigation,
-                ));
-                cache.record_failure(url, self.now_seconds);
-                continue;
-            }
-            match validate_candidate_page(&rendered) {
-                Ok(search_form) => {
-                    cache.record_success(url, self.now_seconds);
-                    validated.push(ValidatedCandidate {
-                        candidate,
-                        rendered_url: rendered.url,
-                        search_form,
-                    });
-                }
-                Err(reason) => {
-                    failures.push(failure(FailureStage::CandidateValidation, url, reason));
-                    cache.record_failure(url, self.now_seconds);
-                }
-            }
-        }
-
-        let cache_warning = cache
+    pub fn finish_discovery_run(&self, mut run: DiscoveryRun) -> DiscoveryReport {
+        let cache_warning = run
+            .cache
             .save(&self.cache_file)
             .err()
             .map(|_| "proxy health cache could not be updated".to_string());
-        if validated.is_empty() {
-            return Err(DiscoveryError::NoUsableCandidates {
-                failures,
-                cache_warning,
-            });
-        }
-        Ok(DiscoveryOutcome {
-            candidates: validated,
-            failures,
+        DiscoveryReport {
+            failures: run.failures,
             cache_warning,
-        })
+        }
     }
+
+    async fn load_next_source(
+        &self,
+        renderer: &mut dyn PageRenderer,
+        run: &mut DiscoveryRun,
+    ) -> bool {
+        let Some(source) = run.sources.get(run.source_index).cloned() else {
+            return false;
+        };
+        run.source_index += 1;
+        if self
+            .policy
+            .validate(&source, Duration::from_secs(5))
+            .await
+            .is_err()
+        {
+            run.failures.push(failure(
+                FailureStage::DiscoverySource,
+                &source,
+                FailureReason::RejectedNavigation,
+            ));
+            return true;
+        }
+        let rendered = match renderer.render(&source).await {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                run.failures.push(failure(
+                    FailureStage::DiscoverySource,
+                    &source,
+                    reason_from_browser_error(&error),
+                ));
+                return true;
+            }
+        };
+        if self
+            .policy
+            .validate(&rendered.url, Duration::from_secs(5))
+            .await
+            .is_err()
+        {
+            run.failures.push(failure(
+                FailureStage::DiscoverySource,
+                &rendered.url,
+                FailureReason::RejectedNavigation,
+            ));
+            return true;
+        }
+        let room = run
+            .candidate_limit
+            .saturating_sub(run.attempted.saturating_add(run.pending.len()));
+        for candidate in extract_candidates(&rendered, room) {
+            push_candidate(
+                &mut run.pending,
+                &mut run.seen_hosts,
+                candidate,
+                run.candidate_limit.saturating_sub(run.attempted),
+            );
+        }
+        true
+    }
+
+    async fn accept_candidate(
+        &self,
+        renderer: &mut dyn PageRenderer,
+        cache: &mut HealthCache,
+        candidate: &CandidateUrl,
+    ) -> Result<ValidatedCandidate, DiscoveryFailure> {
+        let url = candidate.as_url();
+        if self
+            .policy
+            .validate(url, Duration::from_secs(5))
+            .await
+            .is_err()
+        {
+            cache.record_failure(url, self.now_seconds);
+            return Err(failure(
+                FailureStage::CandidatePreflight,
+                url,
+                FailureReason::RejectedNavigation,
+            ));
+        }
+        let rendered = match renderer.render(url).await {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                cache.record_failure(url, self.now_seconds);
+                return Err(failure(
+                    FailureStage::CandidateRender,
+                    url,
+                    reason_from_browser_error(&error),
+                ));
+            }
+        };
+        if self
+            .policy
+            .validate(&rendered.url, Duration::from_secs(5))
+            .await
+            .is_err()
+        {
+            cache.record_failure(url, self.now_seconds);
+            return Err(failure(
+                FailureStage::CandidateValidation,
+                &rendered.url,
+                FailureReason::RejectedNavigation,
+            ));
+        }
+        match validate_candidate_page(&rendered) {
+            Ok(search_form) => {
+                cache.record_success(url, self.now_seconds);
+                Ok(ValidatedCandidate {
+                    candidate: candidate.clone(),
+                    rendered_url: rendered.url,
+                    search_form,
+                })
+            }
+            Err(reason) => {
+                cache.record_failure(url, self.now_seconds);
+                Err(failure(FailureStage::CandidateValidation, url, reason))
+            }
+        }
+    }
+}
+
+pub struct DiscoveryRun {
+    cache: HealthCache,
+    pending: VecDeque<CandidateUrl>,
+    seen_hosts: HashSet<String>,
+    failures: Vec<DiscoveryFailure>,
+    sources: Vec<Url>,
+    source_index: usize,
+    attempted: usize,
+    candidate_limit: usize,
+}
+
+pub struct DiscoveryReport {
+    pub failures: Vec<DiscoveryFailure>,
+    pub cache_warning: Option<String>,
 }
 
 pub fn extract_candidates(document: &RenderedDocument, limit: usize) -> Vec<CandidateUrl> {
@@ -668,7 +757,7 @@ fn is_access_denied_page(lower_html: &str) -> bool {
 }
 
 fn push_candidate(
-    output: &mut Vec<CandidateUrl>,
+    output: &mut VecDeque<CandidateUrl>,
     seen_hosts: &mut HashSet<String>,
     candidate: CandidateUrl,
     limit: usize,
@@ -677,7 +766,7 @@ fn push_candidate(
         return;
     }
     if seen_hosts.insert(host_key(candidate.as_url())) {
-        output.push(candidate);
+        output.push_back(candidate);
     }
 }
 
@@ -1169,11 +1258,55 @@ mod tests {
         assert_eq!(
             visited.lock().expect("visited lock").as_slice(),
             [
-                source.to_string(),
                 cached.to_string(),
-                "https://93.184.216.7/".to_string()
+                "https://93.184.216.7/".to_string(),
+                source.to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn fresh_cached_success_is_revalidated_before_source_pages_render() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let source = Url::parse("https://93.184.216.1/list").expect("source URL");
+        let cached = Url::parse("https://93.184.216.6/?entry=1").expect("cached URL");
+        let fallback = Url::parse("https://93.184.216.7/").expect("fallback URL");
+        let cache_path = temp.path().join(CACHE_FILE_NAME);
+        let mut cache = HealthCache::empty();
+        cache.record_success(&cached, NOW - 5);
+        cache.save(&cache_path).expect("save cache");
+        let visited = Arc::new(Mutex::new(Vec::new()));
+        let mut renderer = MockRenderer {
+            pages: HashMap::from([
+                (
+                    source.to_string(),
+                    Ok(document(source.as_str(), "<html></html>")),
+                ),
+                (
+                    cached.to_string(),
+                    Ok(document(cached.as_str(), valid_page())),
+                ),
+                (
+                    fallback.to_string(),
+                    Ok(document(fallback.as_str(), valid_page())),
+                ),
+            ]),
+            visited: Arc::clone(&visited),
+        };
+        let engine = DiscoveryEngine::for_test(temp.path(), NavigationPolicy::production(), NOW);
+        let mut run = engine.start_discovery_run(&discovery_settings(source, vec![fallback]));
+
+        let validated = engine
+            .validate_next_candidate(&mut renderer, &mut run)
+            .await
+            .expect("cached candidate validates");
+
+        assert_eq!(validated.candidate.as_url(), &cached);
+        assert_eq!(
+            visited.lock().expect("visited lock").as_slice(),
+            [cached.to_string()]
+        );
+        engine.finish_discovery_run(run);
     }
 
     #[test]

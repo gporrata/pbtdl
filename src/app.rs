@@ -3,10 +3,10 @@
 use crate::browser::{BrowserSession, NavigationPolicy};
 use crate::cli::Cli;
 use crate::config::{AppConfig, ConfigEnvironment, ConfigPaths, DiscoveryConfig, load_or_create};
-use crate::discovery::{DiscoveryEngine, DiscoveryError, ValidatedCandidate};
+use crate::discovery::{DiscoveryEngine, DiscoveryError, DiscoveryReport};
 use crate::downloader::LocalDownloader;
 use crate::model::{MagnetUri, TorrentResult};
-use crate::search::{SearchEngine, SearchError};
+use crate::search::{SearchEngine, SearchError, SearchFailure};
 use crate::selection::{ResultChooser, TerminalChooser, format_result};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -20,12 +20,7 @@ const MAX_QUERY_BYTES: usize = 2_048;
 
 #[async_trait]
 pub trait WorkflowProvider: Send {
-    async fn discover(&mut self) -> Result<Vec<ValidatedCandidate>>;
-    async fn search(
-        &mut self,
-        candidates: &[ValidatedCandidate],
-        query: &str,
-    ) -> Result<Vec<TorrentResult>>;
+    async fn collect(&mut self, query: &str) -> Result<Vec<TorrentResult>>;
 }
 
 #[async_trait]
@@ -106,11 +101,7 @@ pub async fn collect_results(
     query: &str,
 ) -> Result<Vec<TorrentResult>> {
     validate_query(query)?;
-    let candidates = provider.discover().await?;
-    if candidates.is_empty() {
-        bail!("discovery returned no validated candidates");
-    }
-    provider.search(&candidates, query).await
+    provider.collect(query).await
 }
 
 fn validate_query(query: &str) -> Result<()> {
@@ -184,56 +175,89 @@ struct BrowserWorkflowProvider<'a> {
 
 #[async_trait]
 impl WorkflowProvider for BrowserWorkflowProvider<'_> {
-    async fn discover(&mut self) -> Result<Vec<ValidatedCandidate>> {
-        let outcome = self
+    async fn collect(&mut self, query: &str) -> Result<Vec<TorrentResult>> {
+        let mut run = self
             .discovery_engine
-            .discover_and_validate(self.browser, &self.discovery_settings)
-            .await
-            .map_err(discovery_error)?;
-        if !outcome.failures.is_empty() {
-            self.diagnostics.push(format!(
-                "Discovery skipped {} source/candidate attempt(s): {}",
-                outcome.failures.len(),
-                outcome
-                    .failures
-                    .iter()
-                    .take(3)
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ));
+            .start_discovery_run(&self.discovery_settings);
+        let mut search_failures = Vec::new();
+        let mut validated_any = false;
+        let mut announced_search = false;
+        let found = loop {
+            let Some(validated) = self
+                .discovery_engine
+                .validate_next_candidate(self.browser, &mut run)
+                .await
+            else {
+                break None;
+            };
+            validated_any = true;
+            if !announced_search {
+                eprintln!("{}", style("Searching rendered candidate pages...").bold());
+                announced_search = true;
+            }
+            match self
+                .search_engine
+                .search_candidates(self.browser, &[validated], query)
+                .await
+            {
+                Ok(outcome) => {
+                    search_failures.extend(outcome.failures);
+                    break Some(outcome.results);
+                }
+                Err(error) => search_failures.extend(error.failures),
+            }
+        };
+        let report = self.discovery_engine.finish_discovery_run(run);
+        if let Some(results) = found {
+            record_workflow_diagnostics(self, &report, &search_failures);
+            return Ok(results);
         }
-        if let Some(warning) = outcome.cache_warning {
-            self.diagnostics.push(format!("Cache warning: {warning}"));
+        if !validated_any {
+            return Err(discovery_error(DiscoveryError::NoUsableCandidates {
+                failures: report.failures,
+                cache_warning: report.cache_warning,
+            }));
         }
-        Ok(outcome.candidates)
+        Err(search_error(SearchError {
+            failures: search_failures,
+        }))
     }
+}
 
-    async fn search(
-        &mut self,
-        candidates: &[ValidatedCandidate],
-        query: &str,
-    ) -> Result<Vec<TorrentResult>> {
-        eprintln!("{}", style("Searching rendered candidate pages...").bold());
-        let outcome = self
-            .search_engine
-            .search_candidates(self.browser, candidates, query)
-            .await
-            .map_err(search_error)?;
-        if !outcome.failures.is_empty() {
-            self.diagnostics.push(format!(
-                "Search skipped {} candidate(s): {}",
-                outcome.failures.len(),
-                outcome
-                    .failures
-                    .iter()
-                    .take(3)
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ));
-        }
-        Ok(outcome.results)
+fn record_workflow_diagnostics(
+    provider: &mut BrowserWorkflowProvider<'_>,
+    report: &DiscoveryReport,
+    search_failures: &[SearchFailure],
+) {
+    if !report.failures.is_empty() {
+        provider.diagnostics.push(format!(
+            "Discovery skipped {} source/candidate attempt(s): {}",
+            report.failures.len(),
+            report
+                .failures
+                .iter()
+                .take(3)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    if let Some(warning) = &report.cache_warning {
+        provider
+            .diagnostics
+            .push(format!("Cache warning: {warning}"));
+    }
+    if !search_failures.is_empty() {
+        provider.diagnostics.push(format!(
+            "Search skipped {} candidate(s): {}",
+            search_failures.len(),
+            search_failures
+                .iter()
+                .take(3)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
     }
 }
 
@@ -294,7 +318,7 @@ impl DownloadService for ProductionDownloader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::{FormMethod, QueryInput, normalize_candidate};
+    use crate::discovery::{FormMethod, QueryInput, ValidatedCandidate, normalize_candidate};
     use crate::model::MagnetUri;
     use clap::Parser;
     use std::fs;
@@ -348,16 +372,11 @@ mod tests {
 
     #[async_trait]
     impl WorkflowProvider for MockProvider {
-        async fn discover(&mut self) -> Result<Vec<ValidatedCandidate>> {
+        async fn collect(&mut self, _query: &str) -> Result<Vec<TorrentResult>> {
             self.calls.lock().expect("call lock").push("discover");
-            Ok(self.candidates.clone())
-        }
-
-        async fn search(
-            &mut self,
-            _candidates: &[ValidatedCandidate],
-            _query: &str,
-        ) -> Result<Vec<TorrentResult>> {
+            if self.candidates.is_empty() {
+                bail!("discovery returned no validated candidates");
+            }
             self.calls.lock().expect("call lock").push("search");
             Ok(self.results.clone())
         }
