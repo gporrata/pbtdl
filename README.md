@@ -30,6 +30,21 @@ Interactive selection is the default. Add `--auto` to select the highest-ranked 
 
 The first invocation creates the commented XDG configuration if it is missing and then continues with those defaults. Edit that file to change discovery sources, direct seed candidates, timeouts, result presentation, the browser executable, or downloader settings. Existing configuration is never overwritten.
 
+The installed `pbtdl` command runs the download inside a `vopono` OpenVPN namespace. Killing that process can leave OpenVPN running with its `veth` pair still in place. The next run then fails with `RTNETLINK answers: File exists` while creating a pair named `vo_c_…`.
+
+`vopono list` and `vopono stop` do not see that leftover. The namespace is already gone, and OpenVPN is the process holding the interface. Stop the `openvpn` process whose parent pid is 1 and whose command contains `pbtdl/surfshark.auth`:
+
+```sh
+ps -eo pid,ppid,cmd | grep '[o]penvpn'
+sudo kill <pid>
+```
+
+The interface disappears with that process. If it is still present, delete the host end named in the error. That name ends in `_d`:
+
+```sh
+sudo ip link delete <interface>
+```
+
 ## End-to-end design
 
 ```text
