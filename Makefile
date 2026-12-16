@@ -1,14 +1,11 @@
 BIN := target/release/pbtdl
 CARGO_BINDIR := $(HOME)/.cargo/bin
 LOCAL_BINDIR := $(HOME)/.local/bin
+WRAPPER := pbtdl
 
 ifeq ($(origin BINDIR), undefined)
 ifeq ($(origin PREFIX), undefined)
-ifneq ($(wildcard $(CARGO_BINDIR)),)
-BINDIR := $(CARGO_BINDIR)
-else
-BINDIR := $(LOCAL_BINDIR)
-endif
+BINDIR :=
 else
 BINDIR := $(PREFIX)/bin
 endif
@@ -20,5 +17,17 @@ build:
 	cargo build --release
 
 install: build
-	install -d "$(DESTDIR)$(BINDIR)"
-	install -m 755 "$(BIN)" "$(DESTDIR)$(BINDIR)/pbtdl"
+	dest='$(DESTDIR)'; \
+	dir='$(BINDIR)'; \
+	if [ -z "$$dir" ]; then \
+	  if [ -d '$(CARGO_BINDIR)' ]; then \
+	    dir='$(CARGO_BINDIR)'; \
+	  else \
+	    dir='$(LOCAL_BINDIR)'; \
+	    install -d "$$dest$$dir"; \
+	  fi; \
+	else \
+	  install -d "$$dest$$dir"; \
+	fi; \
+	install -m 755 '$(BIN)' "$$dest$$dir/_pbtdl"; \
+	install -m 755 '$(WRAPPER)' "$$dest$$dir/pbtdl"

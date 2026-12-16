@@ -1,0 +1,39 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ $# -eq 0 ]]; then
+  printf 'Usage: vpn <command> [<arg>...]\n' >&2
+  exit 2
+fi
+
+dir=${XDG_CONFIG_HOME:-$HOME/.config}/pbtdl
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+profile=$tmp/profile.ovpn
+remote=$(awk '$1 == "remote" { print $2; exit }' "$dir/default.ovpn")
+ip=$(getent ahostsv4 "$remote" | awk 'NR == 1 { print $1; exit }')
+grep -v -E '^(fast-io|cipher|data-ciphers|data-ciphers-fallback)([[:space:]]|$)' \
+  "$dir/default.ovpn" \
+  | sed "s/^remote [^[:space:]]*/remote ${ip}/" > "$profile"
+printf '%s\n' \
+  'disable-dco' \
+  'data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305' \
+  >> "$profile"
+chmod 600 "$profile"
+
+run=$tmp/run
+{
+  printf '%s\n' '#!/bin/bash'
+  printf 'exec'
+  printf ' %q' "$@"
+  printf '\n'
+} > "$run"
+chmod 700 "$run"
+
+vopono exec \
+  --custom "$profile" \
+  --protocol openvpn \
+  --auth-user-pass "$dir/surfshark.auth" \
+  --disable-ipv6 \
+  -- "$run"
