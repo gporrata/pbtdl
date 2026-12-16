@@ -3,7 +3,10 @@
 use crate::browser::{
     BrowserError, BrowserFormTarget, BrowserResult, BrowserSession, RenderedDocument,
 };
-use crate::discovery::{CandidateUrl, SearchForm, ValidatedCandidate, validate_candidate_page};
+use crate::discovery::{
+    CandidateUrl, FormMethod, SearchForm, SubmittedControl, ValidatedCandidate,
+    validate_candidate_page,
+};
 use crate::model::{MagnetUri, TorrentResult, sanitize_display_text};
 use async_trait::async_trait;
 use scraper::{ElementRef, Html, Selector};
@@ -25,7 +28,11 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(75);
 #[async_trait]
 pub trait SearchRenderer: Send {
     async fn open(&mut self, url: &Url) -> BrowserResult<RenderedDocument>;
-    async fn submit(&mut self, form: &SearchForm, query: &str) -> BrowserResult<()>;
+    async fn submit(
+        &mut self,
+        form: &SearchForm,
+        query: &str,
+    ) -> BrowserResult<Option<RenderedDocument>>;
     async fn current(&mut self) -> BrowserResult<RenderedDocument>;
 }
 
@@ -35,7 +42,17 @@ impl SearchRenderer for BrowserSession {
         self.navigate(url).await
     }
 
-    async fn submit(&mut self, form: &SearchForm, query: &str) -> BrowserResult<()> {
+    async fn submit(
+        &mut self,
+        form: &SearchForm,
+        query: &str,
+    ) -> BrowserResult<Option<RenderedDocument>> {
+        if form.method == FormMethod::Get {
+            if let Some(url) = build_get_search_url(&form.action, &form.controls, query) {
+                let document = self.navigate(&url).await?;
+                return Ok(Some(document));
+            }
+        }
         self.submit_form(
             &BrowserFormTarget {
                 form_index: form.form_index,
@@ -45,7 +62,8 @@ impl SearchRenderer for BrowserSession {
             },
             query,
         )
-        .await
+        .await?;
+        Ok(None)
     }
 
     async fn current(&mut self) -> BrowserResult<RenderedDocument> {
@@ -176,16 +194,18 @@ impl SearchEngine {
                     continue;
                 }
             };
-            if let Err(error) = renderer.submit(&search_form, query).await {
-                failures.push(search_failure(
-                    SearchFailureStage::FormSubmission,
-                    candidate_url,
-                    browser_reason(&error),
-                ));
-                continue;
-            }
-
-            let rendered = match self.wait_for_result_state(renderer).await {
+            let submitted = match renderer.submit(&search_form, query).await {
+                Ok(document) => document,
+                Err(error) => {
+                    failures.push(search_failure(
+                        SearchFailureStage::FormSubmission,
+                        candidate_url,
+                        browser_reason(&error),
+                    ));
+                    continue;
+                }
+            };
+            let rendered = match recognized_submission(self, renderer, submitted).await {
                 Ok(rendered) => rendered,
                 Err(reason) => {
                     failures.push(search_failure(
@@ -267,6 +287,43 @@ enum ResultState {
 struct RecognizedDocument {
     document: RenderedDocument,
     state: ResultState,
+}
+
+fn build_get_search_url(action: &Url, controls: &[SubmittedControl], query: &str) -> Option<Url> {
+    if !controls.iter().any(|control| control.uses_search_query) {
+        return None;
+    }
+    let mut url = action.clone();
+    let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+    for control in controls {
+        let value = if control.uses_search_query {
+            query
+        } else {
+            control.value.as_str()
+        };
+        encoded.append_pair(&control.name, value);
+    }
+    let serialized = encoded.finish();
+    if serialized.is_empty() {
+        url.set_query(None);
+    } else {
+        url.set_query(Some(&serialized));
+    }
+    Some(url)
+}
+
+async fn recognized_submission(
+    engine: &SearchEngine,
+    renderer: &mut dyn SearchRenderer,
+    submitted: Option<RenderedDocument>,
+) -> Result<RecognizedDocument, SearchFailureReason> {
+    if let Some(document) = submitted {
+        let state = recognize_result_state(&document);
+        if state != ResultState::Pending {
+            return Ok(RecognizedDocument { document, state });
+        }
+    }
+    engine.wait_for_result_state(renderer).await
 }
 
 fn recognize_result_state(document: &RenderedDocument) -> ResultState {
@@ -607,6 +664,91 @@ mod tests {
     }
 
     #[test]
+    fn get_search_url_uses_form_order_and_replaces_the_query() {
+        let action = Url::parse("https://proxy.example/s/?unused=1").expect("action");
+        let controls = vec![
+            SubmittedControl {
+                name: "q".to_string(),
+                value: String::new(),
+                uses_search_query: true,
+            },
+            SubmittedControl {
+                name: "page".to_string(),
+                value: "0".to_string(),
+                uses_search_query: false,
+            },
+            SubmittedControl {
+                name: "orderby".to_string(),
+                value: "99".to_string(),
+                uses_search_query: false,
+            },
+        ];
+
+        let url = build_get_search_url(&action, &controls, "Night of the Living Dead")
+            .expect("query control");
+
+        assert_eq!(
+            url.as_str(),
+            "https://proxy.example/s/?q=Night+of+the+Living+Dead&page=0&orderby=99"
+        );
+    }
+
+    #[tokio::test]
+    async fn rendered_get_document_is_used_without_polling() {
+        let page = document(
+            "https://proxy.example/search/Night%20of%20the%20Living%20Dead/1/99/0",
+            include_str!("../tests/fixtures/search/classic.html"),
+        );
+        let mut renderer = ImmediateRenderer {
+            document: page,
+            current_calls: 0,
+        };
+        let engine = SearchEngine::new(Duration::from_secs(1));
+
+        let outcome = engine
+            .search_candidates(
+                &mut renderer,
+                &[candidate("https://93.184.216.20/")],
+                "query",
+            )
+            .await
+            .expect("rendered document should parse");
+
+        assert_eq!(outcome.results.len(), 1);
+        assert_eq!(renderer.current_calls, 0);
+    }
+
+    struct ImmediateRenderer {
+        document: RenderedDocument,
+        current_calls: usize,
+    }
+
+    #[async_trait]
+    impl SearchRenderer for ImmediateRenderer {
+        async fn open(&mut self, url: &Url) -> BrowserResult<RenderedDocument> {
+            Ok(document(
+                url.as_str(),
+                include_str!("../tests/fixtures/discovery/valid_candidate.html"),
+            ))
+        }
+
+        async fn submit(
+            &mut self,
+            _form: &SearchForm,
+            _query: &str,
+        ) -> BrowserResult<Option<RenderedDocument>> {
+            Ok(Some(self.document.clone()))
+        }
+
+        async fn current(&mut self) -> BrowserResult<RenderedDocument> {
+            self.current_calls += 1;
+            Err(BrowserError::Timeout {
+                stage: "document read",
+            })
+        }
+    }
+
+    #[test]
     fn parses_classic_modern_and_generic_rendered_shapes() {
         let classic = parse_rendered_results(&document(
             "https://proxy.example/search?q=test",
@@ -738,6 +880,7 @@ mod tests {
                 },
                 action: url.join("search").expect("search action"),
                 method: FormMethod::Get,
+                controls: Vec::new(),
             },
         }
     }
@@ -753,7 +896,11 @@ mod tests {
             unreachable!("wait-state test does not open a page")
         }
 
-        async fn submit(&mut self, _form: &SearchForm, _query: &str) -> BrowserResult<()> {
+        async fn submit(
+            &mut self,
+            _form: &SearchForm,
+            _query: &str,
+        ) -> BrowserResult<Option<RenderedDocument>> {
             unreachable!("wait-state test does not submit a form")
         }
 
@@ -814,14 +961,18 @@ mod tests {
             Ok(page)
         }
 
-        async fn submit(&mut self, _form: &SearchForm, query: &str) -> BrowserResult<()> {
+        async fn submit(
+            &mut self,
+            _form: &SearchForm,
+            query: &str,
+        ) -> BrowserResult<Option<RenderedDocument>> {
             self.queries
                 .lock()
                 .expect("query lock")
                 .push(query.to_string());
             let active = self.active.as_ref().expect("active candidate");
             self.current = self.submitted.get(active).cloned();
-            Ok(())
+            Ok(None)
         }
 
         async fn current(&mut self) -> BrowserResult<RenderedDocument> {

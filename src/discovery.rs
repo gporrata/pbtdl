@@ -57,11 +57,19 @@ impl fmt::Display for CandidateUrl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmittedControl {
+    pub name: String,
+    pub value: String,
+    pub uses_search_query: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchForm {
     pub form_index: usize,
     pub input: QueryInput,
     pub action: Url,
     pub method: FormMethod,
+    pub controls: Vec<SubmittedControl>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -560,7 +568,56 @@ fn parse_search_form(
         },
         action,
         method,
+        controls: submitted_controls(form, input_index),
     })
+}
+
+fn submitted_controls(form: ElementRef<'_>, query_input_index: usize) -> Vec<SubmittedControl> {
+    let mut controls = Vec::new();
+    for (index, input) in form
+        .select(&selector("input"))
+        .take(HARD_MAX_INPUTS_PER_FORM)
+        .enumerate()
+    {
+        let input_type = input
+            .value()
+            .attr("type")
+            .unwrap_or("text")
+            .to_ascii_lowercase();
+        if matches!(
+            input_type.as_str(),
+            "submit" | "button" | "image" | "reset" | "file" | "password"
+        ) {
+            continue;
+        }
+        if input.value().attr("disabled").is_some() {
+            continue;
+        }
+        if matches!(input_type.as_str(), "checkbox" | "radio")
+            && input.value().attr("checked").is_none()
+        {
+            continue;
+        }
+        let Some(name) = input
+            .value()
+            .attr("name")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let uses_search_query = index == query_input_index;
+        controls.push(SubmittedControl {
+            name: name.to_string(),
+            value: if uses_search_query {
+                String::new()
+            } else {
+                input.value().attr("value").unwrap_or("").to_string()
+            },
+            uses_search_query,
+        });
+    }
+    controls
 }
 
 fn has_torrent_context(html: &Html, lower_html: &str) -> bool {
@@ -879,6 +936,46 @@ mod tests {
         assert_eq!(form.form_index, 0);
         assert_eq!(form.input.name.as_deref(), Some("q"));
         assert_eq!(form.action.as_str(), "https://93.184.216.2/search");
+        assert!(
+            form.controls
+                .iter()
+                .any(|control| control.uses_search_query)
+        );
+    }
+
+    #[test]
+    fn submitted_controls_keep_hidden_fields_and_skip_unchecked_boxes() {
+        let html = r#"<!doctype html><html><body>
+            <nav><a href="/browse">Browse torrents</a></nav>
+            <form action="/s/" method="get">
+              <input type="search" name="q" value="old">
+              <input type="checkbox" name="video" value="on">
+              <input type="hidden" name="page" value="0">
+              <input type="hidden" name="orderby" value="99">
+              <input type="submit" name="lucky" value="Lucky">
+            </form>
+          </body></html>"#;
+
+        let form =
+            validate_candidate_page(&document("https://93.184.216.2/", html)).expect("valid form");
+
+        assert_eq!(
+            form.controls
+                .iter()
+                .map(|control| {
+                    (
+                        control.name.as_str(),
+                        control.value.as_str(),
+                        control.uses_search_query,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                ("q", "", true),
+                ("page", "0", false),
+                ("orderby", "99", false)
+            ]
+        );
     }
 
     struct MockRenderer {

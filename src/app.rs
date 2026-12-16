@@ -335,6 +335,7 @@ mod tests {
                 },
                 action: url,
                 method: FormMethod::Get,
+                controls: Vec::new(),
             },
         }
     }
