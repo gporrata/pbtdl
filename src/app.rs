@@ -296,6 +296,7 @@ struct ProductionDownloader(LocalDownloader);
 #[async_trait]
 impl DownloadService for ProductionDownloader {
     async fn download(&mut self, magnet: &MagnetUri, output_directory: &Path) -> Result<()> {
+        crate::downloader::ensure_aria2_dht_files();
         let outcome = self.0.download(magnet, output_directory).await?;
         if outcome.new_files.is_empty() {
             println!("Downloader completed; no newly created files could be attributed.");

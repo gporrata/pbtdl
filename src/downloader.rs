@@ -256,6 +256,56 @@ fn ensure_supported(kind: ClientKind) -> DownloadResult<()> {
     }
 }
 
+const DHT_HEADER: [u8; 8] = [0xa1, 0xa2, 0x02, 0x00, 0x00, 0x00, 0x00, 0x03];
+const EMPTY_DHT_LEN: usize = 56;
+
+pub(crate) fn ensure_aria2_dht_files() {
+    let Some(cache_dir) = aria2_cache_dir() else {
+        return;
+    };
+    ensure_loadable_dht_file(&cache_dir.join("dht.dat"));
+    ensure_loadable_dht_file(&cache_dir.join("dht6.dat"));
+}
+
+fn aria2_cache_dir() -> Option<PathBuf> {
+    if let Some(cache_home) = std::env::var_os("XDG_CACHE_HOME") {
+        if !cache_home.is_empty() {
+            return Some(PathBuf::from(cache_home).join("aria2"));
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(".cache/aria2"))
+}
+
+fn ensure_loadable_dht_file(path: &Path) {
+    if dht_file_loads(path) {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let _ = std::fs::write(path, empty_dht_routing_table());
+}
+
+fn dht_file_loads(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    bytes.len() >= EMPTY_DHT_LEN && bytes[..DHT_HEADER.len()] == DHT_HEADER
+}
+
+fn empty_dht_routing_table() -> [u8; EMPTY_DHT_LEN] {
+    let mut table = [0_u8; EMPTY_DHT_LEN];
+    table[..DHT_HEADER.len()].copy_from_slice(&DHT_HEADER);
+    table[24] = 1;
+    table
+}
+
 fn build_arguments(
     kind: ClientKind,
     magnet: &MagnetUri,
@@ -397,6 +447,37 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&path, permissions).expect("make executable");
         path
+    }
+
+    #[test]
+    fn missing_or_truncated_dht_file_is_replaced_and_a_loadable_file_is_kept() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let missing = temp.path().join("nested/dht.dat");
+        ensure_loadable_dht_file(&missing);
+        let created = fs::read(&missing).expect("read created table");
+        assert!(dht_file_loads(&missing));
+        assert_eq!(created.len(), EMPTY_DHT_LEN);
+        assert_eq!(&created[..DHT_HEADER.len()], &DHT_HEADER);
+
+        let kept = temp.path().join("kept.dat");
+        let mut existing = empty_dht_routing_table().to_vec();
+        existing.extend_from_slice(&[9, 9, 9, 9]);
+        fs::write(&kept, &existing).expect("write existing table");
+        ensure_loadable_dht_file(&kept);
+        assert_eq!(fs::read(&kept).expect("read kept table"), existing);
+
+        let truncated = temp.path().join("truncated.dat");
+        fs::write(&truncated, DHT_HEADER).expect("write truncated table");
+        ensure_loadable_dht_file(&truncated);
+        assert!(dht_file_loads(&truncated));
+
+        let bad_header = temp.path().join("bad.dat");
+        fs::write(&bad_header, vec![0_u8; EMPTY_DHT_LEN]).expect("write bad table");
+        ensure_loadable_dht_file(&bad_header);
+        assert_eq!(
+            &fs::read(&bad_header).expect("read repaired table")[..8],
+            &DHT_HEADER
+        );
     }
 
     #[test]
